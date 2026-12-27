@@ -145,16 +145,16 @@ function survey(target){
  <details style="margin-top:18px" ${extra.slice(2).some(Boolean)?'open':''}><summary>Thông tin trên vé (không bắt buộc)</summary><p class="muted">Các mục này chỉ giúp nhận diện chuyến bay và không tham gia tính điểm.</p>
  <div class="fields">${other.map((v,i)=>i<2?'':`<label>${v}<input id="e${i}" type="${i===4?'date':'text'}" maxlength="60" oninput="extra[${i}]=this.value;route()"></label>`).join('')}</div></details></article>
  <article><h3>Thông tin hành khách</h3><div class="fields">${[0,1,2].map(field).join('')}</div></article>
- <article><h3>Đánh giá dịch vụ</h3><p>Chọn từ 1 (rất kém) đến 5 (rất tốt). Chọn 0 nếu chưa sử dụng dịch vụ. Điểm 0 được bỏ qua khi tính điểm mô phỏng. Riêng xử lý hành lý chấm từ 1 đến 5.</p>
+ <article><h3>Đánh giá dịch vụ</h3><p>Chọn từ 1 (rất kém) đến 5 (rất tốt). Chọn 0 nếu chưa sử dụng dịch vụ. Mô hình nhận giá trị 0 cho dịch vụ chưa sử dụng. Riêng xử lý hành lý chấm từ 1 đến 5.</p>
  <div class="grid ratings"></div></article>
  <button class="primary" onclick="predict()">Dự đoán mức độ hài lòng</button><div role="alert" id="notice"></div>
  <details class="sample" ${idx>=0?'open':''}><summary>Dữ liệu mẫu dành cho buổi bảo vệ</summary><p class="muted">Chọn một tình huống để điền thử. Bạn có thể quay lại phiếu tự nhập bất cứ lúc nào.</p><div class="flex">${cases.map(([name,a,b],i)=>`<button class="${idx===i?'chosen':''}" onclick="sample(${i})">${a} – ${b} · ${name}</button>`).join('')}</div></details>
  </div><aside id="result"><div class="row"><b>Phiếu khảo sát</b><span class="badge">${idx<0?'Tự nhập':'Dữ liệu mẫu'}</span></div>
- <p id="route"></p><div id="progress"></div><div class="track progress"><div></div></div>
+ <p class="muted" id="rfState" role="status"></p><p id="route"></p><div id="progress"></div><div class="track progress"><div></div></div>
  <div id="out" aria-live="polite"></div>
  <div id="controls" hidden><label>Ngưỡng phân loại <output>${threshold}%</output><input type="range" min="10" max="90" value="${threshold}" oninput="threshold=+this.value;update()"></label>
  </div>
- <div id="history"></div><details class="note"><summary>Cách tính điểm mô phỏng</summary><p>Điểm là trung bình có trọng số của các dịch vụ đã dùng, quy về thang 100. Wi-Fi và làm thủ tục trực tuyến có trọng số 2, các mục khác là 1. Cộng 2 điểm cho phổ thông đặc biệt hoặc 4 cho thương gia. Trừ 1 điểm mỗi 5 phút trễ trung bình, tối đa 25 điểm.</p>Điểm từ 0 đến 100 chỉ để minh họa. Thông tin cá nhân, mục đích và quãng đường không tham gia công thức. Bản demo chưa kết nối Random Forest.</details></aside></div>`
+ <div id="history"></div><details class="note"><summary>Mô hình dự đoán thế nào?</summary><p>SkyScope chuyển 22 giá trị thành dữ liệu đầu vào theo đúng cách đã dùng khi huấn luyện. Mỗi cây trả về tỷ lệ khách hài lòng tại nút lá. Trung bình của 150 cây là xác suất dự đoán.</p>Trên ngưỡng đã chọn, hệ thống xếp vào nhóm hài lòng. Ngưỡng mặc định là 50%. Dữ liệu phiếu được xử lý ngay trên trình duyệt.</details></aside></div>`
  target.querySelectorAll("input,select").forEach(e=>e.autocomplete="off");extra.forEach((v,i)=>$('#e'+i).value=v)
  ratings();syncFlight()
  for(const id of ['f2','f5','f6','f7'])if(typeof raw[id]==='string'&&(id!=='f5'||manual))$('#'+id).value=raw[id]
@@ -166,12 +166,61 @@ function ratings(){
 }
 function rate(i,n,b){y[i]=n;for(const t of b.parentElement.children){t.classList.toggle('chosen',t===b);t.setAttribute('aria-pressed',t===b)}edit()}
 function edit(){if(manual)$('#km').textContent=x[5]===null?'':'≈ '+Math.round(x[5]*1.609344).toLocaleString('vi-VN')+' km';score=null;$('#notice').textContent='';$('.missing')?.classList.remove('missing');update();persist()}
+let forestBuffer=null, loadingForest=false
+async function unpackForest(){
+ const bytes=Uint8Array.from(atob(globalThis.skyWeights),ch=>ch.charCodeAt(0))
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+ const buffer=await new Response(stream).arrayBuffer()
+ if(buffer.byteLength%16 || skyForest.roots.length!==150)throw Error('model')
+ forestBuffer=new DataView(buffer)
+ globalThis.skyWeights=null
+}
+function predictRow(row){
+ const m=globalThis.skyForest
+ const input=m.numeric.map((c,i)=>Math.fround(((row[c]??m.median[i])-m.center[i])/m.scale[i]))
+ m.categorical.forEach((c,i)=>{
+  if(!m.levels[i].includes(row[c]))throw Error('Giá trị phân loại không hợp lệ')
+  for(const level of m.levels[i])input.push(+(row[c]===level))
+ })
+ let p=0
+ for(const root of m.roots){
+  let pos=root*16
+  while(true){
+   const f=forestBuffer.getInt32(pos,true), v=forestBuffer.getFloat64(pos+8,true)
+   if(f<0){p+=v;break}
+   pos=input[f]<=v?pos+16:forestBuffer.getInt32(pos+4,true)*16
+  }
+ }
+ return p/m.roots.length
+}
 function calculate(x,y){
- let total=0,w=0
- y.forEach((v,i)=>{if(v){let k=i===0||i===5?2:1;total+=k*v;w+=k}})
- return Math.round(10*Math.min(100,Math.max(0,20*total/w+2*x[4]-Math.min(25,(x[6]+x[7])/10))))/10
+ const row=[['Female','Male'][x[0]],['Loyal Customer','disloyal Customer'][x[1]],x[2],
+ ['Business travel','Personal Travel'][x[3]],['Eco','Eco Plus','Business'][x[4]],x[5],...y,x[6],x[7]]
+ return predictRow(row)*100
+}
+function modelStatus(message){
+ const el=$('#rfState')
+ if(el)el.textContent=message
+ document.querySelectorAll('button[onclick="predict()"]').forEach(b=>b.disabled=!forestBuffer)
+}
+async function loadForest(){
+ if(forestBuffer){modelStatus('Random Forest · 150 cây đã sẵn sàng');return}
+ modelStatus('Đang tải mô hình Random Forest…')
+ if(loadingForest)return
+ loadingForest=true
+ try{
+  if(!globalThis.skyWeights)await new Promise((resolve,reject)=>{
+   const script=document.createElement('script');script.onload=resolve;script.onerror=reject
+   script.src='./model.js';document.head.append(script)
+  })
+  await unpackForest()
+  modelStatus('Random Forest · 150 cây đã sẵn sàng')
+ }catch{
+  modelStatus('Không tải được model.js. Kiểm tra tệp và tải lại trang bằng Chrome hoặc Edge mới.')
+ }finally{loadingForest=false}
 }
 function predict(){
+ if(!forestBuffer){loadForest();return}
  if(!manual&&(!extra[0]||!extra[1])){
  const sel=$(extra[0]?'#e1':'#e0')
  sel.scrollIntoView({block:'center'});sel.focus();sel.reportValidity()
@@ -187,7 +236,7 @@ function predict(){
   $('#notice').textContent='Vui lòng hoàn thành mục '+(i!==undefined?fields[i][0]:labels[j])+'.'
   return
  }
- const result={score:calculate(x,y),idx,threshold,time:Date.now()}
+ const result={model:"rf150",score:calculate(x,y),idx,threshold,time:Date.now()}
  if(!historyError){
   try{
    const latest=localStorage.getItem(historyKey)
@@ -209,9 +258,9 @@ function update(){
  $('#controls').hidden=score===null
  $('output').textContent=threshold+'%'
  if(score===null){
- $('#out').innerHTML='<p>'+(count===22?'Đã đủ thông tin. Nhấn nút dự đoán để xem kết quả.':'Hoàn thành phiếu để xem điểm hài lòng mô phỏng.')+'</p><button class="primary" style="width:100%" onclick="predict()">'+(count===22?'Dự đoán mức độ hài lòng':'Đến mục còn thiếu')+'</button>';return}
- let good=score>=threshold,color=good?'#117669':'#bb531f'
- $('#out').innerHTML=`<p class="note">Đã dự đoán xong. Phiếu vừa gửi đã được làm trống.</p><div class="ring" style="background:conic-gradient(${color} ${score}%,#ecf1f7 0)"><b>${fmt(score)}</b></div><center class="muted">Điểm hài lòng mô phỏng</center><h3 style="text-align:center;color:${color};margin:12px 0 22px">${good?'Hài lòng':'Trung lập hoặc không hài lòng'}</h3>`
+ $('#out').innerHTML='<p>'+(count===22?'Đã đủ thông tin. Nhấn nút dự đoán để xem kết quả.':'Hoàn thành phiếu để dự đoán xác suất hài lòng.')+'</p><button class="primary" style="width:100%" onclick="predict()">'+(count===22?'Dự đoán mức độ hài lòng':'Đến mục còn thiếu')+'</button>';loadForest();return}
+ loadForest();let good=score>threshold,color=good?'#117669':'#bb531f'
+ $('#out').innerHTML=`<p class="note">Đã dự đoán xong. Phiếu vừa gửi đã được làm trống.</p><div class="ring" style="background:conic-gradient(${color} ${score}%,#ecf1f7 0)"><b>${fmt(score)}</b></div><center class="muted">Xác suất hài lòng · Random Forest</center><h3 style="text-align:center;color:${color};margin:12px 0 22px">${good?'Hài lòng':'Trung lập hoặc không hài lòng'}</h3>`
 }
 function stamp(h){
  return Number.isFinite(h.time)&&Math.abs(h.time)<8.64e15?new Date(h.time).toLocaleString('vi-VN'):''
@@ -221,28 +270,28 @@ function showHistory(){
  const box=$('#history')
  if(!latest){box.innerHTML='';return}
  const diff=previous?Math.round(10*(latest.score-previous.score))/10:0
- const comparison=previous?`<b>So sánh 2 lần gần nhất</b><br>Lần trước ${fmt(previous.score)} · Mới nhất ${fmt(latest.score)}<br><b>${diff===0?'Không thay đổi':(diff>0?'Tăng ':'Giảm ')+Math.abs(diff).toFixed(1).replace('.',',')+' điểm'}</b>`:'Dự đoán thêm một lần để so sánh hai kết quả gần nhất.'
+ const comparison=previous&&latest.model!==previous.model?'<b>Hai phương pháp khác nhau</b><br>Điểm mô phỏng cũ được giữ lại. Hãy dự đoán thêm một lần để so sánh hai kết quả Random Forest.':previous?`<b>So sánh 2 lần gần nhất</b><br>Lần trước ${fmt(previous.score)} · Mới nhất ${fmt(latest.score)}<br><b>${diff===0?'Không thay đổi':(diff>0?'Tăng ':'Giảm ')+Math.abs(diff).toFixed(1).replace('.',',')+' điểm'}</b>`:'Dự đoán thêm một lần để so sánh hai kết quả gần nhất.'
  box.innerHTML=`<div class="note">${comparison}</div><div class="row"><b>Lịch sử dự đoán (${historyList.length})</b><button class="mini" onclick="clearHistory()">Xóa lịch sử</button></div>`+
- historyList.slice(0,historyLimit).map((h,i)=>`<div class="row muted" style="padding:12px 0;border-bottom:1px solid #dae4ef"><div><b>Lần ${historyList.length-i} · ${fmt(h.score)}</b><br>${h.idx<0?'Tự nhập':'Mẫu '+cases[h.idx][1]+' – '+cases[h.idx][2]}<br>${stamp(h)}</div><button class="mini" onclick="restore(${i})">Xem lại</button></div>`).join('')+
+ historyList.slice(0,historyLimit).map((h,i)=>`<div class="row muted" style="padding:12px 0;border-bottom:1px solid #dae4ef"><div><b>Lần ${historyList.length-i} · ${fmt(h.score)}</b> · ${h.model==='rf150'?'RF':'Mô phỏng cũ'}<br>${h.idx<0?'Tự nhập':'Mẫu '+cases[h.idx][1]+' – '+cases[h.idx][2]}<br>${stamp(h)}</div><button class="mini" onclick="restore(${i})">Xem lại</button></div>`).join('')+
  (historyList.length>historyLimit?`<button class="mini" style="margin-top:10px" onclick="historyLimit+=10;showHistory()">Xem thêm (${historyList.length-historyLimit} kết quả còn lại)</button>`:'')
 }
 function restore(i){
  const h=historyList[i]
  const box=document.createElement('dialog')
  box.style.cssText='border:1px solid #dae4ef;border-radius:16px;padding:24px;color:#102947;width:min(90%,400px)'
- box.innerHTML=`<h3>Kết quả lần ${historyList.length-i}</h3><p>${stamp(h)}</p><b>${fmt(h.score)} · ${h.score>=h.threshold?'Hài lòng':'Trung lập hoặc không hài lòng'}</b><p>Ngưỡng phân loại ${h.threshold}%</p><button>Đóng</button>`
+ box.innerHTML=`<h3>Kết quả lần ${historyList.length-i}</h3><p>${h.model==='rf150'?'Random Forest':'Mô phỏng cũ'} · ${stamp(h)}</p><b>${fmt(h.score)} · ${h.score>h.threshold?'Hài lòng':'Trung lập hoặc không hài lòng'}</b><p>Ngưỡng phân loại ${h.threshold}%</p><button>Đóng</button>`
  document.body.append(box);box.querySelector('button').onclick=()=>box.close()
  box.onclose=()=>box.remove();box.showModal()
 }
 function bars(data){return data.map(([n,v])=>`<div class="row"><span>${n}</span><b>${v.toFixed(2).replace('.',',')}%</b></div><div class="track"><div style="width:${v}%"></div></div>`).join('')}
 function stats(){
- main.innerHTML=`<h1>Thống kê và phân tích</h1><p>Số liệu thực nghiệm từ báo cáo tuần 6 của nhóm 3, độc lập với phần mô phỏng.</p><div class="grid stats">
+ main.innerHTML=`<h1>Thống kê và phân tích</h1><p>Số liệu thực nghiệm từ báo cáo tuần 6 của nhóm 3, đối chiếu với lần huấn luyện lại trên bộ Airline Passenger Satisfaction.</p><div class="grid stats">
  <article><h3>So sánh mô hình</h3><p>Trung bình 5 lần kiểm định chéo trên 103.904 mẫu huấn luyện.</p><div class="flex" style="margin-bottom:20px"><button onclick="chart(0)">F1-score</button><button onclick="chart(1)">Độ chính xác</button></div><div id="chart"></div></article>
  <article><h3>Random Forest trên tập kiểm tra</h3><p>25.976 mẫu độc lập · 150 cây quyết định</p>${bars([['Độ chính xác',96.29],['Precision',97.15],['Recall',94.32],['F1-score',95.71],['ROC-AUC',99.41]])}</article>
  <article><h3>Ma trận nhầm lẫn</h3><table><tr><th>Thực tế</th><th>Dự đoán 0</th><th>Dự đoán 1</th></tr><tr><td>Lớp 0</td><td style="background:#def5ec">14.258</td><td>315</td></tr><tr><td>Lớp 1</td><td>648</td><td style="background:#def5ec">10.755</td></tr></table><p>0 là trung lập hoặc không hài lòng. 1 là hài lòng.</p><b>963 dự đoán sai trên 25.976 mẫu (3,71%).</b></article>
  <article><h3>Ba đặc trưng quan trọng nhất</h3><p>Mức giảm hiệu quả trung bình khi xáo trộn từng đặc trưng (Permutation Importance).</p>${[['Mục đích chuyến đi','0,200608'],['Wi-Fi trên máy bay','0,141822'],['Loại khách hàng','0,092902']].map(([n,v])=>`<p class="row">${n}<b>${v}</b></p>`).join('')}<div class="note">Các giá trị này phản ánh mức độ mô hình phụ thuộc vào từng đặc trưng trên tập dữ liệu, không chứng minh quan hệ nhân quả.</div></article></div>`;chart(0)
 }
 function chart(i){document.querySelectorAll('.flex button').forEach((b,j)=>b.classList.toggle('chosen',i===j));$('#chart').innerHTML=bars(['Random Forest','Decision Tree','Logistic Regression','Dummy'].map((n,j)=>[n,[[95.59,94.21,85.3,0],[96.24,95.08,87.52,56.67]][i][j]]))}
-function about(){main.innerHTML=`<h1>Giới thiệu SkyScope</h1><div class="stack"><article><small>ICTU · Nhóm 3 · Học máy</small><h2>Dự đoán mức độ hài lòng của hành khách hàng không</h2><p>Nhóm sử dụng bộ Airline Passenger Satisfaction trên Kaggle. Mỗi phiếu ghi nhận một chuyến bay của một hành khách, gồm 3 thông tin cá nhân, 5 thông tin hành trình và 14 đánh giá dịch vụ.</p><p>Tọa độ tham khảo từ <a style="text-decoration:underline" href="https://en.wikipedia.org/wiki/List_of_airports_in_Vietnam" target="_blank" rel="noopener">danh sách sân bay Việt Nam</a>. Việc chọn một cặp sân bay chỉ để ước tính khoảng cách, không xác nhận có chuyến bay thẳng.</p><p>Hai nhãn cần phân biệt là hài lòng và trung lập hoặc không hài lòng. Điểm 0 trong đánh giá dịch vụ có nghĩa là chưa dùng hoặc không áp dụng.</p></article><div class="grid stats"><article><h3>Thực nghiệm của nhóm</h3><p>Nhóm bỏ các cột định danh, điền khuyết bằng trung vị và chuẩn hóa 18 cột số với RobustScaler. Bốn cột phân loại được điền bằng giá trị phổ biến nhất rồi mã hóa One-Hot.</p><p>Random Forest đạt F1 trung bình cao nhất khi kiểm định chéo. Nhóm đánh giá mô hình đã chọn trên 25.976 phiếu riêng biệt.</p><a class="btn" href="#stats">Xem số liệu</a></article><article><h3>Phạm vi bản demo</h3><p>Các chuyến bay mẫu là tình huống giả định. Trang dự đoán sử dụng công thức minh họa để thử thay đổi dịch vụ. Mô hình đã huấn luyện chưa được kết nối.</p><p>Phiếu đang nhập và toàn bộ lịch sử dự đoán được giữ trên trình duyệt này. Nút Xóa phiếu và lịch sử sẽ xóa dữ liệu đó.</p><a class="btn primary" href="#demo">Điền phiếu khảo sát</a></article></div></div>`}
+function about(){main.innerHTML=`<h1>Giới thiệu SkyScope</h1><div class="stack"><article><small>ICTU · Nhóm 3 · Học máy</small><h2>Dự đoán mức độ hài lòng của hành khách hàng không</h2><p>Nhóm sử dụng bộ Airline Passenger Satisfaction trên Kaggle. Mỗi phiếu ghi nhận một chuyến bay của một hành khách, gồm 3 thông tin cá nhân, 5 thông tin hành trình và 14 đánh giá dịch vụ.</p><p>Tọa độ tham khảo từ <a style="text-decoration:underline" href="https://en.wikipedia.org/wiki/List_of_airports_in_Vietnam" target="_blank" rel="noopener">danh sách sân bay Việt Nam</a>. Việc chọn một cặp sân bay chỉ để ước tính khoảng cách, không xác nhận có chuyến bay thẳng.</p><p>Hai nhãn cần phân biệt là hài lòng và trung lập hoặc không hài lòng. Điểm 0 trong đánh giá dịch vụ có nghĩa là chưa dùng hoặc không áp dụng.</p></article><div class="grid stats"><article><h3>Thực nghiệm của nhóm</h3><p>Nhóm bỏ các cột định danh, điền khuyết bằng trung vị và chuẩn hóa 18 cột số với RobustScaler. Bốn cột phân loại được điền bằng giá trị phổ biến nhất rồi mã hóa One-Hot.</p><p>Random Forest đạt F1 trung bình cao nhất khi kiểm định chéo. Nhóm đánh giá mô hình đã chọn trên 25.976 phiếu riêng biệt.</p><a class="btn" href="#stats">Xem số liệu</a></article><article><h3>Mô hình trên website</h3><p>Nhóm huấn luyện lại Random Forest bằng Python và scikit-learn trên 103.904 dòng từ <a style="text-decoration:underline" href="https://www.kaggle.com/datasets/teejmahal20/airline-passenger-satisfaction">Kaggle · TJ Klein</a>. Website nạp 150 cây từ model.js và chạy trực tiếp bằng JavaScript. Các chuyến bay mẫu là dữ liệu giả định.</p><p>Phiếu đang nhập và toàn bộ lịch sử dự đoán được giữ trên trình duyệt này. Nút Xóa phiếu và lịch sử sẽ xóa dữ liệu đó.</p><a class="btn primary" href="#demo">Điền phiếu khảo sát</a></article></div></div>`}
 function render(){let pages={home,demo,stats,about},id=location.hash.slice(1);if(!Object.hasOwn(pages,id))id='home';document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+id));pages[id]();scrollTo(0,0)}
 onhashchange=render;render()
