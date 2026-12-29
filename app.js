@@ -154,7 +154,7 @@ function survey(target){
  <div id="out" aria-live="polite"></div>
  <div id="controls" hidden><label>Ngưỡng phân loại <output>${threshold}%</output><input type="range" min="10" max="90" value="${threshold}" oninput="threshold=+this.value;update()"></label>
  </div>
- <div id="history"></div><details class="note"><summary>Mô hình dự đoán thế nào?</summary><p>SkyScope chuyển 22 giá trị thành dữ liệu đầu vào theo đúng cách đã dùng khi huấn luyện. Mỗi cây trả về tỷ lệ khách hài lòng tại nút lá. Trung bình của 150 cây là xác suất dự đoán.</p>Trên ngưỡng đã chọn, hệ thống xếp vào nhóm hài lòng. Ngưỡng mặc định là 50%. Dữ liệu phiếu được xử lý ngay trên trình duyệt.</details></aside></div>`
+ <div id="insights"></div><div id="history"></div><details class="note"><summary>Mô hình dự đoán thế nào?</summary><p>SkyScope chuyển 22 giá trị thành dữ liệu đầu vào theo đúng cách đã dùng khi huấn luyện. Mỗi cây trả về tỷ lệ khách hài lòng tại nút lá. Trung bình của 150 cây là xác suất dự đoán.</p>Trên ngưỡng đã chọn, hệ thống xếp vào nhóm hài lòng. Ngưỡng mặc định là 50%. Dữ liệu phiếu được xử lý ngay trên trình duyệt.</details></aside></div>`
  target.querySelectorAll("input,select").forEach(e=>e.autocomplete="off");extra.forEach((v,i)=>$('#e'+i).value=v)
  ratings();syncFlight()
  for(const id of ['f2','f5','f6','f7'])if(typeof raw[id]==='string'&&(id!=='f5'||manual))$('#'+id).value=raw[id]
@@ -219,6 +219,119 @@ async function loadForest(){
   modelStatus('Không tải được model.js. Kiểm tra tệp và tải lại trang bằng Chrome hoặc Edge mới.')
  }finally{loadingForest=false}
 }
+let lastPrediction
+const advice=[
+ 'Kiểm tra vùng mất sóng và hướng dẫn kết nối ngay tại ghế.',
+ 'Gửi thông báo đổi giờ sớm và đề xuất khung giờ thay thế.',
+ 'Rút gọn bước đặt vé và hiển thị tổng chi phí trước khi thanh toán.',
+ 'Bổ sung biển chỉ đường và báo đổi cửa qua điện thoại.',
+ 'Cho khách chọn suất ăn trước và kiểm tra nhiệt độ khi phục vụ.',
+ 'Đơn giản hóa việc xác nhận thông tin và tải thẻ lên máy bay.',
+ 'Kiểm tra đệm, tựa đầu và độ ngả trước mỗi chuyến.',
+ 'Kiểm tra màn hình, tai nghe và bổ sung nội dung tiếng Việt.',
+ 'Chủ động hỏi nhu cầu và phản hồi nhanh khi khách gọi.',
+ 'Công bố khoảng cách ghế và gợi ý ghế rộng khi đặt vé.',
+ 'Thông báo băng chuyền, thời gian chờ và nơi báo thất lạc.',
+ 'Mở thêm quầy vào giờ cao điểm và hướng dẫn khách xếp hàng.',
+ 'Bố trí các lượt phục vụ nước và hỗ trợ khách trong suốt chuyến bay.',
+ 'Kiểm tra bàn ăn, túi ghế và nhà vệ sinh trước khi đón khách.'
+]
+// Re-run the same forest with one service at a time changed.
+function collectInsights(h){
+ h.ratings=y.slice()
+ h.route=manual?x[5]+' dặm':extra.slice(0,2).join(' – ')
+ h.effects=y.flatMap((v,i)=>{
+  if(!v)return []
+  const alt=y.slice();alt[i]=v<=3?4:3
+  const delta=h.score-calculate(x,alt)
+  return Math.abs(delta)>=.05?[{i,delta}]:[]
+ }).sort((a,b)=>Math.abs(b.delta)-Math.abs(a.delta)).slice(0,3)
+ return h
+}
+function reportData(h){
+ const title=h.score>h.threshold?'Hài lòng':'Trung lập hoặc không hài lòng'
+ const model=h.model==='rf150'?'Random Forest · 150 cây':'Mô phỏng cũ'
+ const meta=[h.idx>=0?'Mẫu':'Tự nhập',h.route,stamp(h)].filter(Boolean).join('   ·   ')
+ const effects=(h.effects||[]).map(({i,delta})=>[labels[i]+' ('+h.ratings[i]+'/5)',(delta>0?'+':'−')+Math.abs(delta).toFixed(1).replace('.',',')+' điểm %'])
+ const tips=(h.ratings||[]).map((v,i)=>({v,i})).filter(t=>t.v>=1&&t.v<=3).sort((a,b)=>a.v-b.v).slice(0,3).map(({i,v})=>labels[i]+' ('+v+'/5) — '+advice[i])
+ if(!tips.length&&h.ratings)tips.push('Không có dịch vụ đã sử dụng nào dưới 4 điểm. Hãy duy trì chất lượng và tiếp tục thu thập phản hồi.')
+ const note=!h.ratings?'Phiếu cũ chỉ lưu kết quả. Hãy dự đoán lại để xem phân tích dịch vụ.':!effects.length?'Không có chênh lệch đáng kể khi thử lần lượt từng dịch vụ đã dùng ở mức đối chiếu (4 nếu chấm 1–3, 3 nếu chấm 4–5).':'Mỗi lần chỉ đổi một điểm dịch vụ (1–3 thành 4, 4–5 thành 3). Dấu + hoặc − cho biết xác suất gốc cao hay thấp hơn khi đổi. So sánh này không chứng minh quan hệ nhân quả.'
+ return {title,model,meta,effects,tips,note}
+}
+function insights(h){
+ const {effects,tips,note,meta}=reportData(h)
+ const el=document.createElement('section')
+ el.className='analysisRF'
+ el.innerHTML='<button class="primary" style="width:100%">Tải kết quả PDF</button><p class="muted"></p><h3>Vì sao có kết quả này?</h3><p>'+note+'</p>'
+ el.querySelector('p').textContent=meta
+ el.querySelector('button').onclick=()=>downloadReport(h)
+ for(const [name,d] of effects){
+  const line=document.createElement('div')
+  line.className='row'
+  line.style.cssText='padding:9px 0;border-bottom:1px solid #dae4ef;gap:8px'
+  line.innerHTML='<span></span><b style="white-space:nowrap;color:'+(d.startsWith('+')?'#087569':'#b23732')+'"></b>'
+  line.firstChild.textContent=name;line.lastChild.textContent=d;el.append(line)
+ }
+ if(tips.length){
+  el.insertAdjacentHTML('beforeend','<h3 style="margin-top:20px">Gợi ý cho hãng bay</h3>')
+  tips.forEach(t=>{const p=document.createElement('p');p.className='note';p.textContent=t;el.append(p)})
+ }
+ return el
+}
+// Render locally so Vietnamese text works offline without external font downloads.
+function downloadReport(h){
+ const {title,model,meta,effects,tips,note}=reportData(h)
+ const canvas=document.createElement('canvas');canvas.width=1600;canvas.height=2264
+ const c=canvas.getContext('2d');c.scale(2,2)
+ const navy='#102947',blue='#225bad',teal='#077469'
+ function rect(x,y,w,r,color){c.fillStyle=color;c.fillRect(x,y,w,r)}
+ function line(s,x,y,size=16,color=navy,bold=false,width=696){
+  c.fillStyle=color;c.font=(bold?'bold ':'')+size+'px Arial, sans-serif';c.fillText(s,x,y,width)
+ }
+ let top=335
+ function paragraph(s){
+  c.font='16px Arial, sans-serif';let row=''
+  for(const word of s.split(' ')){
+   if(c.measureText(row+word).width>686){line(row,52,top);top+=22;row=''}
+   row+=word+' '
+  }
+  line(row,52,top);top+=30
+ }
+ rect(0,0,800,1132,'white');rect(0,0,800,116,navy)
+ line('SkyScope',52,50,30,'white',true);line('ICTU    /    NHÓM 3',600,48,15,'#adcfff',true)
+ line('PHIẾU ĐÁNH GIÁ CHUYẾN BAY',52,88,16,'#b8ddff',true)
+ line(meta,52,150);rect(52,172,696,90,'#edf5ff')
+ line(fmt(h.score),68,225,36,blue,true);line(title,252,209,21,navy,true)
+ line(model+'   ·   Ngưỡng '+h.threshold+'%',252,239,15)
+ line('Giải thích kết quả',52,305,21,blue,true);paragraph(note)
+ for(const [name,d] of effects){line(name,52,top,16,navy,true);line(d,586,top,16,d.startsWith('+')?teal:'#b23732',true);top+=27}
+ if(h.ratings){
+  top+=17;line('Gợi ý cho hãng bay',52,top,21,blue,true);top+=30;tips.forEach(paragraph)
+  top+=16;line('Điểm dịch vụ',52,top,21,blue,true);top+=30
+  h.ratings.forEach((v,i)=>{
+   const x=52+355*Math.floor(i/7), y=top+i%7*32
+   if(i%7%2===0)rect(x,y-20,340,30,'#f1f6fb')
+   line(labels[i],x+7,y,15,navy,false,262);line(v?v+'/5':'—',x+288,y,15,!v?navy:v<4?'#b23732':teal,true)
+  })
+  line('Dấu — chỉ dịch vụ chưa sử dụng. Gợi ý ưu tiên tối đa ba điểm thấp nhất từ 1 đến 3.',52,top+232,14)
+ }
+ rect(52,1056,696,1,'#c6d6e8');line('SkyScope    /    Kết quả dự đoán mang tính tham khảo.',52,1090,15,navy);line('01 / 01',690,1090,14)
+ const jpg=Uint8Array.from(atob(canvas.toDataURL('image/jpeg',.94).split(',')[1]),s=>s.charCodeAt(0))
+ const parts=[],offsets=[0];let len=0
+ function add(v){parts.push(v);len+=v.length}
+ function obj(n,s){offsets[n]=len;add(n+' 0 obj\n'+s+'\nendobj\n')}
+ add('%PDF-1.4\n')
+ obj(1,'<< /Type /Catalog /Pages 2 0 R >>')
+ obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>')
+ obj(3,'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>')
+ const draw='q 595 0 0 842 0 0 cm /Im Do Q\n'
+ obj(4,'<< /Length '+draw.length+' >>\nstream\n'+draw+'endstream')
+ offsets[5]=len;add('5 0 obj\n<< /Type /XObject /Subtype /Image /Width 1600 /Height 2264 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+jpg.length+' >>\nstream\n');add(jpg);add('\nendstream\nendobj\n')
+ const start=len
+ add('xref\n0 6\n0000000000 65535 f \n'+offsets.slice(1).map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+start+'\n%%EOF')
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type:'application/pdf'}));a.download='SkyScope-'+(Number(h.time)||Date.now())+'.pdf';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)
+}
+
 function predict(){
  if(!forestBuffer){loadForest();return}
  if(!manual&&(!extra[0]||!extra[1])){
@@ -243,6 +356,7 @@ function predict(){
    if(latest!==null)historyList=readHistory(JSON.parse(latest))
   }catch{historyError=true}
  }
+ lastPrediction=collectInsights(result)
  const oldIndex=idx
  reset()
  if(oldIndex>=0)idx=oldIndex
@@ -252,6 +366,8 @@ function predict(){
  persist();survey(main);$('#result').scrollTop=0;$('#result').scrollIntoView({block:'nearest',behavior:'smooth'})
 }
 function update(){
+ $('#insights').replaceChildren()
+ if(score!==null&&lastPrediction)$('#insights').append(insights({...lastPrediction,threshold}))
  const count=x.concat(y).filter(v=>v!==null).length
  $('#progress').textContent='Đã hoàn thành '+count+' / 22 mục'
  $('.progress div').style.width=100*count/22+'%'
@@ -278,9 +394,10 @@ function showHistory(){
 function restore(i){
  const h=historyList[i]
  const box=document.createElement('dialog')
- box.style.cssText='border:1px solid #dae4ef;border-radius:16px;padding:24px;color:#102947;width:min(90%,400px)'
+ box.style.cssText='border:1px solid #dae4ef;border-radius:16px;padding:24px;color:#102947;width:min(92%,550px)'
  box.innerHTML=`<h3>Kết quả lần ${historyList.length-i}</h3><p>${h.model==='rf150'?'Random Forest':'Mô phỏng cũ'} · ${stamp(h)}</p><b>${fmt(h.score)} · ${h.score>h.threshold?'Hài lòng':'Trung lập hoặc không hài lòng'}</b><p>Ngưỡng phân loại ${h.threshold}%</p><button>Đóng</button>`
  document.body.append(box);box.querySelector('button').onclick=()=>box.close()
+ box.style.maxHeight='85vh';box.style.overflow='auto';box.append(insights(h))
  box.onclose=()=>box.remove();box.showModal()
 }
 function bars(data){return data.map(([n,v])=>`<div class="row"><span>${n}</span><b>${v.toFixed(2).replace('.',',')}%</b></div><div class="track"><div style="width:${v}%"></div></div>`).join('')}
@@ -292,6 +409,6 @@ function stats(){
  <article><h3>Ba đặc trưng quan trọng nhất</h3><p>Mức giảm hiệu quả trung bình khi xáo trộn từng đặc trưng (Permutation Importance).</p>${[['Mục đích chuyến đi','0,200608'],['Wi-Fi trên máy bay','0,141822'],['Loại khách hàng','0,092902']].map(([n,v])=>`<p class="row">${n}<b>${v}</b></p>`).join('')}<div class="note">Các giá trị này phản ánh mức độ mô hình phụ thuộc vào từng đặc trưng trên tập dữ liệu, không chứng minh quan hệ nhân quả.</div></article></div>`;chart(0)
 }
 function chart(i){document.querySelectorAll('.flex button').forEach((b,j)=>b.classList.toggle('chosen',i===j));$('#chart').innerHTML=bars(['Random Forest','Decision Tree','Logistic Regression','Dummy'].map((n,j)=>[n,[[95.59,94.21,85.3,0],[96.24,95.08,87.52,56.67]][i][j]]))}
-function about(){main.innerHTML=`<h1>Giới thiệu SkyScope</h1><div class="stack"><article><small>ICTU · Nhóm 3 · Học máy</small><h2>Dự đoán mức độ hài lòng của hành khách hàng không</h2><p>Nhóm sử dụng bộ Airline Passenger Satisfaction trên Kaggle. Mỗi phiếu ghi nhận một chuyến bay của một hành khách, gồm 3 thông tin cá nhân, 5 thông tin hành trình và 14 đánh giá dịch vụ.</p><p>Tọa độ tham khảo từ <a style="text-decoration:underline" href="https://en.wikipedia.org/wiki/List_of_airports_in_Vietnam" target="_blank" rel="noopener">danh sách sân bay Việt Nam</a>. Việc chọn một cặp sân bay chỉ để ước tính khoảng cách, không xác nhận có chuyến bay thẳng.</p><p>Hai nhãn cần phân biệt là hài lòng và trung lập hoặc không hài lòng. Điểm 0 trong đánh giá dịch vụ có nghĩa là chưa dùng hoặc không áp dụng.</p></article><div class="grid stats"><article><h3>Thực nghiệm của nhóm</h3><p>Nhóm bỏ các cột định danh, điền khuyết bằng trung vị và chuẩn hóa 18 cột số với RobustScaler. Bốn cột phân loại được điền bằng giá trị phổ biến nhất rồi mã hóa One-Hot.</p><p>Random Forest đạt F1 trung bình cao nhất khi kiểm định chéo. Nhóm đánh giá mô hình đã chọn trên 25.976 phiếu riêng biệt.</p><a class="btn" href="#stats">Xem số liệu</a></article><article><h3>Mô hình trên website</h3><p>Nhóm huấn luyện lại Random Forest bằng Python và scikit-learn trên 103.904 dòng từ <a style="text-decoration:underline" href="https://www.kaggle.com/datasets/teejmahal20/airline-passenger-satisfaction">Kaggle · TJ Klein</a>. Website nạp 150 cây từ model.js và chạy trực tiếp bằng JavaScript. Các chuyến bay mẫu là dữ liệu giả định.</p><p>Phiếu đang nhập và toàn bộ lịch sử dự đoán được giữ trên trình duyệt này. Nút Xóa phiếu và lịch sử sẽ xóa dữ liệu đó.</p><a class="btn primary" href="#demo">Điền phiếu khảo sát</a></article></div></div>`}
+function about(){main.innerHTML=`<h1>Giới thiệu SkyScope</h1><div class="stack"><article><small>ICTU · K22 CNTT · 2026–2027</small><h2>Thành viên nhóm 3</h2><div class="grid stats"><div class="note"><small>01 / THÀNH VIÊN</small><h3>Đàm Long Nhật</h3></div><div class="note"><small>02 / THÀNH VIÊN</small><h3>Nguyễn Quang Nghĩa</h3></div></div><p>Hai thành viên cùng khảo sát dữ liệu, xây dựng quy trình tiền xử lý, huấn luyện và so sánh các mô hình dự đoán.</p><b>Giảng viên hướng dẫn · TS. Nguyễn Tuấn Anh</b></article><article><small>ICTU · Nhóm 3 · Học máy</small><h2>Dự đoán mức độ hài lòng của hành khách hàng không</h2><p>Nhóm sử dụng bộ Airline Passenger Satisfaction trên Kaggle. Mỗi phiếu ghi nhận một chuyến bay của một hành khách, gồm 3 thông tin cá nhân, 5 thông tin hành trình và 14 đánh giá dịch vụ.</p><p>Tọa độ tham khảo từ <a style="text-decoration:underline" href="https://en.wikipedia.org/wiki/List_of_airports_in_Vietnam" target="_blank" rel="noopener">danh sách sân bay Việt Nam</a>. Việc chọn một cặp sân bay chỉ để ước tính khoảng cách, không xác nhận có chuyến bay thẳng.</p><p>Hai nhãn cần phân biệt là hài lòng và trung lập hoặc không hài lòng. Điểm 0 trong đánh giá dịch vụ có nghĩa là chưa dùng hoặc không áp dụng.</p></article><div class="grid stats"><article><h3>Thực nghiệm của nhóm</h3><p>Nhóm bỏ các cột định danh, điền khuyết bằng trung vị và chuẩn hóa 18 cột số với RobustScaler. Bốn cột phân loại được điền bằng giá trị phổ biến nhất rồi mã hóa One-Hot.</p><p>Random Forest đạt F1 trung bình cao nhất khi kiểm định chéo. Nhóm đánh giá mô hình đã chọn trên 25.976 phiếu riêng biệt.</p><a class="btn" href="#stats">Xem số liệu</a></article><article><h3>Mô hình trên website</h3><p>Nhóm huấn luyện lại Random Forest bằng Python và scikit-learn trên 103.904 dòng từ <a style="text-decoration:underline" href="https://www.kaggle.com/datasets/teejmahal20/airline-passenger-satisfaction">Kaggle · TJ Klein</a>. Website nạp 150 cây từ model.js và chạy trực tiếp bằng JavaScript. Các chuyến bay mẫu là dữ liệu giả định.</p><p>Phiếu đang nhập và toàn bộ lịch sử dự đoán được giữ trên trình duyệt này. Nút Xóa phiếu và lịch sử sẽ xóa dữ liệu đó.</p><a class="btn primary" href="#demo">Điền phiếu khảo sát</a></article></div></div>`}
 function render(){let pages={home,demo,stats,about},id=location.hash.slice(1);if(!Object.hasOwn(pages,id))id='home';document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+id));pages[id]();scrollTo(0,0)}
 onhashchange=render;render()
